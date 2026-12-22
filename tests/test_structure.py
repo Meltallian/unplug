@@ -168,3 +168,45 @@ def test_normal_four_second_vocal_lines_do_not_fragment_verse_or_chorus():
     assert len(lyric_blocks) == 1
     assert len(lyric_blocks[0]["lines"]) == 8
 
+
+def test_fold_section_loops_stabilizes_repeating_four_line_verse():
+    from app.pipeline.structure import fold_section_loops
+
+    sections = [
+        {
+            "kind": "lyrics",
+            "name": "Verse 1",
+            "family_id": None,
+            "lines": [
+                {"text": "line one here now", "anchors": [(0, "Em")]},
+                {"text": "line two here now", "anchors": [(0, "C")]},
+                {"text": "line three here now", "anchors": [(0, "G")]},
+                {"text": "line four here now", "anchors": [(0, "D")]},
+                # Second 4-line cycle: bar 2 has a noisy Am glitch instead of C, line 3 matches
+                {"text": "line five here now", "anchors": [(0, "Em")]},
+                {"text": "line six here now", "anchors": [(0, "Am")]},
+                {"text": "line seven here now", "anchors": [(0, "G")]},
+                {"text": "line eight here now", "anchors": [(0, "D")]},
+                # Third 4-line cycle confirms C on slot 1
+                {"text": "line nine here now", "anchors": [(0, "Em")]},
+                {"text": "line ten here now", "anchors": [(0, "C")]},
+                {"text": "line eleven here now", "anchors": [(0, "G")]},
+                {"text": "line twelve here now", "anchors": [(0, "D")]},
+            ],
+        },
+        {
+            "kind": "lyrics",
+            "name": "Tag",
+            "family_id": None,
+            "lines": [
+                {"text": "oh yeah now", "anchors": [(0, "Em"), (1, "D"), (2, "C")]},
+            ],
+        },
+    ]
+    fold_section_loops(sections, key_tuple=(4, "minor"), capo=0)
+    # Slot 1 across all 3 cycles unified to C
+    assert [sections[0]["lines"][c * 4 + 1]["anchors"] for c in range(3)] == [[(0, "C")]] * 3
+    # Short <= 3 word line capped to 2 chords
+    assert len(sections[1]["lines"][0]["anchors"]) == 2
+
+

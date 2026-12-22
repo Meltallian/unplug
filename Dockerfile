@@ -26,6 +26,10 @@ ENV BTC_CHECKPOINT=/opt/models/btc_model_large_voca.pt
 ADD --chmod=644 --checksum=sha256:65147644a518d12f04e32d6f3b26facc3f8dd46e5390956a9424a650c0ce22b9 \
     https://openaipublic.azureedge.net/main/whisper/models/65147644a518d12f04e32d6f3b26facc3f8dd46e5390956a9424a650c0ce22b9/tiny.pt /opt/models/whisper-tiny.pt
 ENV WHISPER_MODEL=/opt/models/whisper-tiny.pt
+# Hybrid Demucs (torchaudio HDEMUCS_HIGH_MUSDB_PLUS): 4-stem separation (drums/bass/other/vocals)
+ADD --chmod=644 --checksum=sha256:a004b2790d73ffeaa535db458a1a79b539dfdbafbccc31f275d07e632ebd7816 \
+    https://download-r2.pytorch.org/torchaudio/models/hdemucs_high_trained.pt /opt/models/hdemucs_high_trained.pt
+ENV HDEMUCS_CHECKPOINT=/opt/models/hdemucs_high_trained.pt
 
 WORKDIR /srv
 COPY pyproject.toml uv.lock ./

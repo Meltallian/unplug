@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import datetime, timezone
 
 from celery import Celery
@@ -14,6 +15,9 @@ from app.pipeline.chords import analyze, load_segments
 from app.pipeline.download import download, resolve_ytdlp_bin
 from app.pipeline.lyrics import fetch_lyrics, guess_artist_track
 from app.pipeline.refine import refine_chart
+from app.pipeline.stems import separate
+
+log = logging.getLogger(__name__)
 
 settings = get_settings()
 celery = Celery("unplug", broker=settings.redis_url, backend=None)
@@ -136,6 +140,13 @@ def process_song(song_id: int) -> None:
         artist, track = guess_artist_track(meta)
         _set(song_id, title=track or meta["title"], duration=meta.get("duration"), artist=artist or meta.get("uploader"))
 
+        _stage(song_id, "stems")
+        try:
+            stem_paths = separate(song_dir, enabled=cfg.enable_stem_separation)
+        except Exception as exc:
+            log.warning("Stem separation failed for %s; falling back to full mix: %s", youtube_id, exc)
+            stem_paths = {}
+
         _stage(song_id, "chords")
         wav = decode(song_dir)
         if not meta.get("duration"):
@@ -143,12 +154,18 @@ def process_song(song_id: int) -> None:
                 meta["duration"] = wav_dur
                 (song_dir / "meta.json").write_text(json.dumps(meta, indent=2))
                 _set(song_id, duration=wav_dur)
-        analysis = analyze(wav, song_dir / "cache" / "chords.json")
+        analysis = analyze(
+            wav,
+            song_dir / "cache" / "chords.json",
+            harmonic_wav=stem_paths.get("harmonic"),
+            bass_wav=stem_paths.get("bass"),
+        )
 
         _stage(song_id, "lyrics")
         lyrics = fetch_lyrics(
             song_dir, wav, meta, analysis, cfg.cookies_file,
             ytdlp_bin=ytdlp_bin, data_dir=cfg.data_dir,
+            vocals_wav=stem_paths.get("vocals"),
         )
         if (match := lyrics.get("match")) and " - " not in match["trackName"]:
             _set(song_id, title=match["trackName"], artist=match["artistName"])

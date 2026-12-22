@@ -23,7 +23,7 @@ import numpy as np
 CHECKPOINT = os.environ.get("BEAT_THIS_CHECKPOINT", "final0")
 DOWNBEAT_TOL = 0.07   # s: a beat counts as a detected downbeat if one is this close
 SHORT_BAR_COST = 3.0  # cost of cutting a bar short (a missed beat, an odd bar)
-SWITCH_COST = 4.0     # cost of going from bars in threes to bars in fours or back (several bars of evidence)
+SWITCH_COST = 6.0     # higher bar before flipping meter mid-song (4/4 <-> 6/8)
 REGROUP_COST = 1.0    # cost of going from bars of 3 to bars of 6 or back (the same count, marked differently)
 # Cost per bar of each length, so that without clear downbeats a song is in four: a grid of
 # threes or sixes must earn its place.
@@ -360,7 +360,7 @@ def normalize_guitar_tempo(bpm: float, meter: int, chords_per_bar: float | None 
     if meter == 4:
         while value < 68.0:
             value *= 2.0
-        if 68.0 <= value < 78.0 and chords_per_bar is not None and chords_per_bar >= 1.8:
+        if 68.0 <= value < 78.0 and chords_per_bar is not None and chords_per_bar >= 1.6:
             value *= 2.0
         while value > 175.0:
             value /= 2.0
@@ -375,3 +375,35 @@ def normalize_guitar_tempo(bpm: float, meter: int, chords_per_bar: float | None 
         while value > 115.0:
             value /= 2.0
     return round(value, 2)
+
+
+def normalize_meters(
+    meters: list[dict],
+    segments: list[dict],
+    downbeats: np.ndarray,
+) -> list[dict]:
+    """Normalize tempo octave errors for every meter section independently."""
+    if not meters:
+        return meters
+    out: list[dict] = []
+    for i, m in enumerate(meters):
+        start = float(m.get("start", 0.0))
+        end = float(meters[i + 1]["start"]) if i + 1 < len(meters) else float("inf")
+        chords_per_bar = None
+        if len(downbeats) >= 2:
+            counts = []
+            for b0, b1 in zip(downbeats, downbeats[1:]):
+                if not (start - 0.1 <= b0 < end - 0.1):
+                    continue
+                active = {
+                    tuple(s["chord"]) if isinstance(s["chord"], list) else s["chord"]
+                    for s in segments
+                    if s["chord"] not in ("N", None) and s["start"] < b1 - 0.1 and s["end"] > b0 + 0.1
+                }
+                if active:
+                    counts.append(len(active))
+            if counts:
+                chords_per_bar = float(np.median(counts))
+        norm = normalize_guitar_tempo(float(m.get("tempo", 0.0)), int(m.get("meter", 4)), chords_per_bar)
+        out.append({**m, "tempo": norm})
+    return out

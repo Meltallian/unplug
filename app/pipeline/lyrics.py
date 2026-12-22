@@ -37,7 +37,7 @@ _NOISE = re.compile(
     re.I)
 _VARIANTS = ("unplugged", "acoustic", "live", "remix", "demo", "piano", "orchestral")
 SAME_LENGTH = 3.0  # seconds; lyrics this close in length to the video need no offset
-OFFSET_VERSION = 6  # bump when the placement changes: cached lyrics are placed again
+OFFSET_VERSION = 7  # bump when the placement changes: cached lyrics are placed again
 REFERENCE_TOL = 2.0  # seconds; the reference recording must be this close in length to the lyrics' own
 WINDOW_S, HOP_S = 30.0, 10.0   # the recordings are matched in windows of this length, this far apart
 MIN_MATCH = 0.6     # mean chord agreement (0..1) a window needs to count as found in the video
@@ -332,6 +332,7 @@ def place(
     *,
     ytdlp_bin: str | None = None,
     data_dir: Path | None = None,
+    vocals_wav: Path | None = None,
 ) -> dict:
     """Put synced lines and their words on the video's timeline.
 
@@ -349,7 +350,8 @@ def place(
     try:
         import librosa
 
-        y, _ = librosa.load(wav, sr=16000, mono=True)
+        listen_wav = vocals_wav if (vocals_wav is not None and vocals_wav.is_file()) else wav
+        y, _ = librosa.load(listen_wav, sr=16000, mono=True)
         first = next((ln["t"] for ln in lines if ln["text"]), 0.0)
         language = words.language_of(y, first)
     except Exception:      # no audio, no model: the old way, unchecked
@@ -416,8 +418,13 @@ def fetch_lyrics(
     *,
     ytdlp_bin: str | None = None,
     data_dir: Path | None = None,
+    vocals_wav: Path | None = None,
 ) -> dict:
     """Lyrics for a song (cached). `analysis`: the chord stage's result, used to place the lyrics."""
+    if vocals_wav is None:
+        candidate = song_dir / "cache" / "stems" / "vocals.wav"
+        if candidate.is_file():
+            vocals_wav = candidate
     out = song_dir / "cache" / "lyrics.json"
     if out.exists():
         try:
@@ -425,7 +432,7 @@ def fetch_lyrics(
             if cached.get("source") == "lrclib" and cached.get("synced") and cached.get("match") \
                     and cached.get("offset_version") != OFFSET_VERSION:
                 cached.update(place(cached["lines"], song_dir, wav, meta, cached["match"], analysis, cookies_file,
-                                    ytdlp_bin=ytdlp_bin, data_dir=data_dir))
+                                    ytdlp_bin=ytdlp_bin, data_dir=data_dir, vocals_wav=vocals_wav))
                 cached["offset_version"] = OFFSET_VERSION
                 save_lyrics(out, cached)
             if cached.get("source") != "none":
@@ -447,7 +454,7 @@ def fetch_lyrics(
                   "query": [artist, track], "match": kept}
         if synced:
             result.update(place(parse_lrc(match["syncedLyrics"]), song_dir, wav, meta, kept, analysis, cookies_file,
-                                ytdlp_bin=ytdlp_bin, data_dir=data_dir))
+                                ytdlp_bin=ytdlp_bin, data_dir=data_dir, vocals_wav=vocals_wav))
         else:
             result["lines"] = plain_lines(match.get("plainLyrics") or "")
     save_lyrics(out, result)

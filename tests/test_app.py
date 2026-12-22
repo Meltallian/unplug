@@ -226,7 +226,7 @@ def test_progress_shows_stage_and_estimate(client):
         song.stage_started_at = datetime.now(timezone.utc) - timedelta(seconds=12)
         s.commit()
     text = client.get(url + "/status").text
-    assert "Detecting chords" in text and "step 2 of 4" in text and "12 s so far" in text and "left in total" in text
+    assert "Detecting chords" in text and "step 3 of 5" in text and "12 s so far" in text and "left in total" in text
 
 
 def test_stage_timings_recorded():

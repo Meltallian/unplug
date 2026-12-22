@@ -12,13 +12,14 @@ from sqlalchemy.orm import Session
 
 from app.models import Song, SongStatus
 
-STAGES = ["download", "chords", "lyrics", "chart"]
-LABELS = {"starting": "Starting", "download": "Downloading the audio", "chords": "Detecting chords",
+STAGES = ["download", "stems", "chords", "lyrics", "chart"]
+LABELS = {"starting": "Starting", "download": "Downloading the audio",
+          "stems": "Separating guitar, bass & vocals", "chords": "Detecting chords",
           "lyrics": "Fetching lyrics", "chart": "Refining and building the chart"}
-PER_MINUTE = {"chords", "lyrics"}   # cost grows with the song's length
-DEFAULTS = {"download": 8.0, "chords": 9.0, "lyrics": 1.5, "chart": 0.5}   # seconds (per audio minute if scaled)
+PER_MINUTE = {"stems", "chords", "lyrics"}   # cost grows with the song's length
+DEFAULTS = {"download": 8.0, "stems": 25.0, "chords": 9.0, "lyrics": 1.5, "chart": 0.5}
 # Faster than this means the stage was served from cache (e.g. a reprocess): not a useful estimate.
-MIN_REAL = {"download": 0.5, "chords": 1.0, "lyrics": 0.1, "chart": 0.0}
+MIN_REAL = {"download": 0.5, "stems": 1.0, "chords": 1.0, "lyrics": 0.1, "chart": 0.0}
 TYPICAL_LENGTH = 240.0              # seconds of audio assumed before the length is known
 
 
@@ -66,10 +67,10 @@ def progress(session: Session, song: Song) -> dict | None:
 
 
 def queue_wait(session: Session, position: int) -> float:
-    """Rough wait before a queued song starts: songs ahead × a typical song ÷ 2 parallel workers."""
+    """Rough wait before a queued song starts: songs ahead × a typical song (1 worker)."""
     typ = typical(session)
     per_song = sum(expected(s, typ, None) for s in STAGES)
-    return per_song * max(position - 1, 0) / 2
+    return per_song * max(position - 1, 0)
 
 
 def fmt(seconds: float) -> str:

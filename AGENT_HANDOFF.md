@@ -32,6 +32,11 @@ The legacy Verovio engraved Score view has been removed.
 - `unplug-llm-bridge.service`: runs `python3 -m app.llm_bridge` as the host user, reading `<DATA_ROOT>/secrets/claude.env` (`chmod 600`). Requires `LLM_BRIDGE_TOKEN` and (for live Claude Opus refinement) a long-lived `CLAUDE_CODE_OAUTH_TOKEN` generated via `claude setup-token`.
 - Docker Compose (`web`, `worker`, `postgres`, `redis`) uses subnet `172.28.0.0/24` and mounts `<DATA_ROOT>/bin:/data/bin:ro`.
 
+## CI/CD (GitHub Actions -> VM)
+- `.github/workflows/ci-cd.yml` runs `uv run pytest -q` (with WeasyPrint system libs) on every PR and push to `main`.
+- On push to `main`, after `test` passes, `deploy` connects via SSH using repository secrets (`VM_HOST`, `VM_USER`, `VM_SSH_KEY`, `VM_KNOWN_HOSTS`).
+- On the VM, the deploy key is restricted in `~/.ssh/authorized_keys` (`command="/usr/local/bin/deploy-unplug.sh",restrict`) so it can only pull `origin/main`, run `docker compose up -d --build`, and verify `/healthz`.
+
 ## Security Rules
 - Public repo: never commit `.env`, cookies, OAuth tokens, bridge tokens, passwords, server IPs, or personal emails.
 - All tests in `pytest` must run strictly offline (mock subprocess/HTTP calls).

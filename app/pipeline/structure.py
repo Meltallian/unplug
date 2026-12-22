@@ -15,7 +15,7 @@ from statistics import median
 from app.music import Key, diatonic, parse_chord, plain, transpose
 
 INSTRUMENTAL_GAP = 6.0
-SECTION_GAP = 3.5
+SECTION_GAP = 4.5
 MAX_LINE = 8.0
 SAME_LINE = 0.8
 MIN_REFRAIN = 2
@@ -51,15 +51,17 @@ def group_blocks(
     heard_map = heard_map or {}
     blocks: list[dict] = []
     prev_end = 0.0
-    prev_t: float | None = None
+    prev_vocal_end: float | None = None
 
     for i, (t, text) in enumerate(timed_lines):
         if not text:
             if blocks and blocks[-1]["kind"] == "lyrics":
                 blocks[-1]["closed"] = True
+            prev_vocal_end = None
             continue
         nxt = next((t2 for t2, x in timed_lines[i + 1:] if x), duration)
         end = min(nxt, t + MAX_LINE)
+        wtimes = heard_map.get((t, text))
 
         if t - prev_end >= instrumental_gap or (not blocks and t > 2.0):
             blocks.append({"kind": "inst", "start": prev_end, "end": t})
@@ -68,17 +70,20 @@ def group_blocks(
             and blocks
             and blocks[-1]["kind"] == "lyrics"
             and not blocks[-1].get("closed")
-            and prev_t is not None
-            and (t - prev_t) >= section_gap
+            and prev_vocal_end is not None
+            and (t - prev_vocal_end) >= section_gap
             and len(blocks[-1]["lines"]) >= 2
         ):
             blocks[-1]["closed"] = True
 
         if not blocks or blocks[-1]["kind"] != "lyrics" or blocks[-1].get("closed"):
             blocks.append({"kind": "lyrics", "lines": []})
-        blocks[-1]["lines"].append((t, end, text, heard_map.get((t, text))))
+        blocks[-1]["lines"].append((t, end, text, wtimes))
         prev_end = end
-        prev_t = t
+        if wtimes:
+            prev_vocal_end = wtimes[-1] + 0.8
+        else:
+            prev_vocal_end = t + min(4.0, 0.35 * max(1, len(text.split())))
 
     if duration - prev_end >= 2.0:
         blocks.append({"kind": "inst", "start": prev_end, "end": duration})

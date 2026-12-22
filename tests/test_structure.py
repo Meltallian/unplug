@@ -142,3 +142,29 @@ def test_build_chordpro_v2_keeps_intro_bars_and_clean_harmonized_choruses():
         assert all("|" not in ln for ln in lines)
         assert "[C]Hold me close tonight" in lines
         assert "[G]Do not let me go" in lines
+
+
+def test_normal_four_second_vocal_lines_do_not_fragment_verse_or_chorus():
+    verse = [
+        "Light me up your cigarette",
+        "Let you drag me till my dying breath",
+        "I will be back wipe the sweat",
+        "Wait outside for you to let me in",
+    ]
+    chorus = [
+        "Hold me close tonight",
+        "Do not let me go",
+        "Say it and it is yours",
+        "Even if it hurts",
+    ]
+    timed = []
+    t = 10.0
+    for block in (verse, chorus):
+        for ln in block:
+            timed.append((t, ln))
+            t += 4.0  # normal mid-tempo vocal cadence (previously fragmented at 3.5s)
+    blocks = group_blocks(timed, duration=t + 2.0)
+    lyric_blocks = [b for b in blocks if b["kind"] == "lyrics"]
+    assert len(lyric_blocks) == 1
+    assert len(lyric_blocks[0]["lines"]) == 8
+

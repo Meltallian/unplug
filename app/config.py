@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     claude_cli_bin: str = ""
     claude_model: str = "opus"
     llm_timeout_seconds: float = 120.0
+    enable_stem_separation: bool = True
 
     @model_validator(mode="after")
     def _dev_mode_is_local_only(self):

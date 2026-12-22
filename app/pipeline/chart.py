@@ -15,6 +15,7 @@ import re
 from app.music import Key, chord_name, transpose
 from app.pipeline.rhythm import time_signature
 from app.pipeline.structure import (
+    fold_section_loops,
     group_blocks,
     harmonize_repeated_sections,
     label_sections,
@@ -377,6 +378,7 @@ def build_structured_draft(
             })
 
     harmonize_repeated_sections(structured, key_tuple=key_tuple, capo=capo)
+    fold_section_loops(structured, key_tuple=key_tuple, capo=capo)
 
     for sec in structured:
         out += ["", f"{{c: {sec['name']}}}"]

@@ -451,6 +451,99 @@ def harmonize_repeated_sections(
     return sections
 
 
+def _primary_root(anchors: list[tuple[int, str]]) -> int | None:
+    if not anchors:
+        return None
+    parsed = parse_chord(anchors[0][1])
+    return parsed[0] if isinstance(parsed, tuple) else None
+
+
+def fold_section_loops(
+    sections: list[dict],
+    key_tuple: Key | None = None,
+    capo: int = 0,
+) -> list[dict]:
+    """Stabilize repeating 4-line chord loops inside long Verses/Choruses.
+
+    Also caps short lyric lines (<= 3 words) to at most 2 chords so metal/rock vocal arpeggios
+    don't produce cluttered 3-chord pileups on tiny phrases.
+    """
+    global_counts: Counter[str] = Counter()
+    for sec in sections:
+        if sec.get("kind") == "lyrics":
+            for ln in sec.get("lines", []):
+                for _, cname in ln.get("anchors", []):
+                    global_counts[cname] += 1
+
+    for sec in sections:
+        if sec.get("kind") != "lyrics":
+            continue
+        lines = sec.get("lines", [])
+
+        # Trim noisy 3+ chord pileups on very short lines (<= 3 words).
+        for ln in lines:
+            n_words = len(_word_spans(ln["text"]))
+            if n_words <= 3 and len(ln.get("anchors", [])) > 2:
+                ln["anchors"] = [ln["anchors"][0], ln["anchors"][-1]]
+
+        if len(lines) < 8 or len(lines) % 4 != 0:
+            continue
+
+        n_cycles = len(lines) // 4
+        # Compare primary roots across 4-line cycles.
+        matches = 0
+        total_slots = 0
+        for slot in range(4):
+            roots = [_primary_root(lines[c * 4 + slot].get("anchors", [])) for c in range(n_cycles)]
+            valid = [r for r in roots if r is not None]
+            if len(valid) >= 2:
+                total_slots += 1
+                top_count = Counter(valid).most_common(1)[0][1]
+                if top_count >= 2 and top_count / len(valid) >= 0.5:
+                    matches += 1
+
+        if total_slots < 3 or matches / total_slots < 0.5:
+            continue
+
+        # Fold each slot across the cycles by majority chord vote + diatonic tie-break.
+        for slot in range(4):
+            slot_lines = [lines[c * 4 + slot] for c in range(n_cycles)]
+            chord_seqs = [ln.get("anchors", []) for ln in slot_lines if ln.get("anchors")]
+            if len(chord_seqs) < 2:
+                continue
+            count_freq = Counter(len(seq) for seq in chord_seqs)
+            best_count = max(count_freq.items(), key=lambda kv: (kv[1], -kv[0]))[0]
+            if best_count == 0 or best_count > 3:
+                continue
+            voters = [seq for seq in chord_seqs if len(seq) == best_count]
+            if len(voters) < 2:
+                continue
+            chosen: list[str] = []
+            for k in range(best_count):
+                cands = [seq[k][1] for seq in voters if k < len(seq)]
+                freq = Counter(cands)
+                best_chord = max(
+                    freq,
+                    key=lambda cname: (
+                        freq[cname],
+                        1 if _is_diatonic_name(cname, key_tuple, capo) else 0,
+                        global_counts[cname],
+                    ),
+                )
+                chosen.append(best_chord)
+            for ln in slot_lines:
+                old = ln.get("anchors", [])
+                n_words = max(1, len(_word_spans(ln["text"])))
+                if len(old) == best_count:
+                    ln["anchors"] = _dedupe_anchors([(idx, c) for (idx, _), c in zip(old, chosen)])
+                else:
+                    # Spread evenly across the line when chord count changes.
+                    idxs = [int(round(k * max(0, n_words - 1) / max(1, best_count))) for k in range(best_count)]
+                    ln["anchors"] = _dedupe_anchors(list(zip(idxs, chosen)))
+
+    return sections
+
+
 def render_line_with_chords(text: str, anchors: list[tuple[int, str]]) -> str:
     """Render a sung line as clean ChordPro: `[Chord]word` with no bar slashes or dots."""
     clean_text = text.replace("|", "/")

@@ -14,6 +14,13 @@ class Settings(BaseSettings):
     cf_access_aud: str = ""
     dev_user_email: str = ""
     max_queued_per_user: int = 5
+    max_upload_mb: int = 50
+    ytdlp_bin: str = ""
+    llm_bridge_url: str = ""
+    llm_bridge_token: str = ""
+    claude_cli_bin: str = ""
+    claude_model: str = "opus"
+    llm_timeout_seconds: float = 120.0
 
     @model_validator(mode="after")
     def _dev_mode_is_local_only(self):
@@ -32,6 +39,10 @@ class Settings(BaseSettings):
     @property
     def songs_dir(self) -> Path:
         return self.data_dir / "songs"
+
+    @property
+    def bin_dir(self) -> Path:
+        return self.data_dir / "bin"
 
 
 @lru_cache

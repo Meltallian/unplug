@@ -1,10 +1,15 @@
+import json
+import os
 import re
+import secrets
+import shutil
+import subprocess
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
-from fastapi import Depends, FastAPI, Form, HTTPException, Request
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -23,15 +28,44 @@ from app.youtube import parse_youtube_id
 
 HERE = Path(__file__).parent
 
+UPLOAD_EXTS = {".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".webm"}
+UPLOAD_CHUNK = 64 * 1024
+MAX_UPLOAD_DURATION = 1800.0  # 30 minutes
+
+# TODO(security): Auth uses Cloudflare Access JWT headers (no session cookies), so state-changing
+# POST requests rely on CF Access + strict same-origin Origin header checks instead of CSRF cookies.
+# TODO(security): Malware scanning/CDR on uploaded audio is omitted for this private single-user app;
+# uploads are extension + magic-byte + ffprobe validated, stored non-executable outside the web root.
 
 app = FastAPI(title="unplug", docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
 templates = Jinja2Templates(directory=HERE / "templates")
 
 
+@app.middleware("http")
+async def _security_middleware(request: Request, call_next):
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        origin = request.headers.get("origin")
+        host = request.headers.get("host")
+        if origin and host:
+            origin_host = urlsplit(origin).netloc.lower()
+            if origin_host != host.lower():
+                from fastapi.responses import JSONResponse
+                return JSONResponse({"detail": "Cross-origin request denied."}, status_code=403)
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "same-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; object-src 'none'; frame-ancestors 'none'"
+    )
+    return response
+
+
 def _static_version() -> str:
-    """A short fingerprint of the static files: in their URLs it makes browsers fetch them again
-    after an update (an old chart.js on a new page shows an empty chart)."""
+    """A short fingerprint of the static files so browsers fetch updated assets automatically."""
     import hashlib
 
     digest = hashlib.sha256()
@@ -47,14 +81,12 @@ templates.env.filters["bar_cells"] = bar_cells
 templates.env.filters["bar_row"] = bar_row
 
 PENDING = (SongStatus.queued, SongStatus.processing)
-# A processing song with no stage update for this long is considered stuck and may be reprocessed.
-# (Queued songs are never "stuck": the worker's atomic claim makes a duplicate message harmless.)
 STALE_AFTER = timedelta(minutes=30)
 
 
 @app.exception_handler(HTTPException)
 async def _friendly_errors(request: Request, exc: HTTPException):
-    if exc.status_code in (400, 404, 409, 413, 429, 503) and "text/html" in request.headers.get("accept", ""):
+    if exc.status_code in (400, 403, 404, 409, 413, 429, 503) and "text/html" in request.headers.get("accept", ""):
         return templates.TemplateResponse(request, "error.html", {"message": exc.detail, "user": None},
                                           status_code=exc.status_code)
     return await http_exception_handler(request, exc)
@@ -98,11 +130,85 @@ def _queue_position(session: Session, song: Song) -> int | None:
     return ahead + 1
 
 
+def _matches_audio_magic(ext: str, head: bytes) -> bool:
+    if len(head) < 4:
+        return False
+    if ext == ".mp3":
+        return head.startswith(b"ID3") or (head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)
+    if ext == ".wav":
+        return len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE"
+    if ext == ".flac":
+        return head.startswith(b"fLaC")
+    if ext in (".ogg", ".opus"):
+        return head.startswith(b"OggS")
+    if ext == ".m4a":
+        return len(head) >= 8 and head[4:8] == b"ftyp"
+    if ext == ".webm":
+        return head.startswith(b"\x1a\x45\xdf\xa3")
+    return False
+
+
+def _probe_audio_duration(path: Path) -> float | None:
+    """Use ffprobe when available to verify an audio stream exists and get duration (seconds)."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe, "-v", "error",
+                "-select_streams", "a:0",
+                "-show_entries", "stream=codec_type:format=duration",
+                "-of", "json",
+                str(path),
+            ],
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        raise HTTPException(400, "That file does not appear to be valid audio.")
+    try:
+        info = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        raise HTTPException(400, "That file does not appear to be valid audio.")
+    if not info.get("streams"):
+        raise HTTPException(400, "No audio stream found in that file.")
+    raw_dur = (info.get("format") or {}).get("duration")
+    if raw_dur is None:
+        return None
+    try:
+        dur = float(raw_dur)
+    except (TypeError, ValueError):
+        return None
+    if dur <= 0 or dur > MAX_UPLOAD_DURATION:
+        raise HTTPException(400, "Audio length must be between 1 second and 30 minutes.")
+    return dur
+
+
+def _clean_label(value: str, fallback: str = "") -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", value or "").strip()
+    return (cleaned or fallback)[:200]
+
+
+def _artist_title_from_filename(filename: str) -> tuple[str, str]:
+    base = Path(os.path.basename((filename or "").replace("\\", "/"))).stem
+    base = _clean_label(re.sub(r"[_]+", " ", base), "Uploaded track")
+    parts = re.split(r"\s*[-–—]\s+", base, maxsplit=1)
+    if len(parts) == 2:
+        return _clean_label(parts[0]), _clean_label(parts[1], base)
+    return "", base
+
+
 @app.get("/", response_class=HTMLResponse)
 def library(request: Request, q: str = "", all: int = 0, user: CurrentUser = Depends(current_user),
             session: Session = Depends(get_session)):
     show_all = bool(all) and user.is_admin
-    if show_all:   # admin: every song on the server, also those in nobody's library
+    if show_all:
         stmt = select(Song).order_by(Song.created_at.desc())
     else:
         stmt = (select(Song).join(LibraryEntry).where(LibraryEntry.user_id == user.id)
@@ -133,17 +239,108 @@ def add_song(request: Request, link: str = Form(...), user: CurrentUser = Depend
             song = Song(youtube_id=youtube_id, submitted_by_id=user.id)
             session.add(song)
             session.commit()
-        except IntegrityError:  # someone added the same video at the same moment
+        except IntegrityError:
             session.rollback()
             new = False
             song = session.scalar(select(Song).where(Song.youtube_id == youtube_id))
     try:
         session.add(LibraryEntry(user_id=user.id, song_id=song.id))
         session.commit()
-    except IntegrityError:  # already in this user's library
+    except IntegrityError:
         session.rollback()
     if new:
         _enqueue(song.id)
+    return RedirectResponse(f"/songs/{song.id}", status_code=303)
+
+
+@app.post("/songs/upload")
+async def upload_song(
+    file: UploadFile = File(...),
+    title: str = Form(""),
+    artist: str = Form(""),
+    user: CurrentUser = Depends(current_user),
+    session: Session = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+):
+    pending = session.scalar(
+        select(func.count()).select_from(Song)
+        .where(Song.submitted_by_id == user.id, Song.status.in_(PENDING)))
+    if pending >= settings.max_queued_per_user:
+        raise HTTPException(429, f"You already have {pending} songs waiting. Try again when one finishes.")
+
+    safe_name = os.path.basename((file.filename or "").replace("\\", "/"))
+    ext = Path(safe_name).suffix.lower()
+    if ext not in UPLOAD_EXTS:
+        raise HTTPException(400, "Unsupported audio format. Upload MP3, M4A, WAV, FLAC, OGG, OPUS, or WEBM.")
+
+    upload_id = f"up_{secrets.token_hex(6)}"
+    songs_root = settings.songs_dir.resolve()
+    songs_root.mkdir(parents=True, exist_ok=True)
+    song_dir = (songs_root / upload_id).resolve()
+    if not str(song_dir).startswith(str(songs_root) + os.sep):
+        raise HTTPException(400, "Invalid upload destination.")
+
+    song_dir.mkdir(parents=True, exist_ok=False)
+    audio_path = (song_dir / f"audio{ext}").resolve()
+    if not str(audio_path).startswith(str(song_dir) + os.sep):
+        shutil.rmtree(song_dir, ignore_errors=True)
+        raise HTTPException(400, "Invalid upload filename.")
+
+    max_bytes = settings.max_upload_mb * 1024 * 1024
+    total = 0
+    head = b""
+    try:
+        with audio_path.open("wb") as out:
+            while chunk := await file.read(UPLOAD_CHUNK):
+                if not head:
+                    head = chunk[:16]
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(413, f"File exceeds {settings.max_upload_mb} MB limit.")
+                out.write(chunk)
+        if total == 0:
+            raise HTTPException(400, "Uploaded file is empty.")
+        if not _matches_audio_magic(ext, head):
+            raise HTTPException(400, "File content does not match the declared audio format.")
+        duration = _probe_audio_duration(audio_path)
+        os.chmod(audio_path, 0o644)
+    except HTTPException:
+        shutil.rmtree(song_dir, ignore_errors=True)
+        raise
+    except Exception:
+        shutil.rmtree(song_dir, ignore_errors=True)
+        raise HTTPException(400, "Could not save uploaded audio file.")
+    finally:
+        await file.close()
+
+    inferred_artist, inferred_title = _artist_title_from_filename(safe_name)
+    final_artist = _clean_label(artist, inferred_artist)
+    final_title = _clean_label(title, inferred_title)
+
+    meta = {
+        "youtube_id": upload_id,
+        "source": "upload",
+        "title": final_title,
+        "artist": final_artist or None,
+        "uploader": None,
+        "track": final_title,
+        "duration": duration,
+        "audio_file": audio_path.name,
+    }
+    (song_dir / "meta.json").write_text(json.dumps(meta, indent=2))
+
+    song = Song(
+        youtube_id=upload_id,
+        title=final_title,
+        artist=final_artist or None,
+        duration=duration,
+        submitted_by_id=user.id,
+    )
+    session.add(song)
+    session.commit()
+    session.add(LibraryEntry(user_id=user.id, song_id=song.id))
+    session.commit()
+    _enqueue(song.id)
     return RedirectResponse(f"/songs/{song.id}", status_code=303)
 
 
@@ -161,8 +358,6 @@ def _song_files(song: Song):
 
 
 def _lyrics_info(song: Song) -> dict:
-    import json
-
     path = _song_files(song) / "cache" / "lyrics.json"
     try:
         return json.loads(path.read_text())
@@ -170,8 +365,15 @@ def _lyrics_info(song: Song) -> dict:
         return {"source": "none", "lines": []}
 
 
+def _chart_meta(song: Song) -> dict:
+    path = _song_files(song) / "cache" / "chart_meta.json"
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {"source": "deterministic"}
+
+
 def _chart_for(session: Session, song: Song, user: CurrentUser) -> tuple[Chart | None, bool]:
-    """The user's own edited copy if any, else the shared draft. Returns (chart, is_own_copy)."""
     own = session.scalar(select(Chart).where(Chart.song_id == song.id, Chart.user_id == user.id))
     if own:
         return own, True
@@ -187,57 +389,15 @@ def song_page(request: Request, song_id: int, user: CurrentUser = Depends(curren
         return templates.TemplateResponse(request, "song.html", {"song": song, "user": user,
                                                                  **_status_info(session, song)})
     lyrics = _lyrics_info(song)
+    cmeta = _chart_meta(song)
     return templates.TemplateResponse(request, "chart.html", {
         "song": song, "user": user, "chart": parse_chordpro(chart.chordpro), "own": own,
         "lyrics_source": lyrics.get("source"), "lyrics_synced": lyrics.get("synced"),
         "lyrics_match": lyrics.get("match"),
+        "chart_source": cmeta.get("source", "deterministic"),
     })
 
 
-@app.get("/songs/{song_id}/score", response_class=HTMLResponse)
-def song_score(song_id: int, width: int = 400, capo: int | None = None, key: int = 0,
-               user: CurrentUser = Depends(current_user), session: Session = Depends(get_session)):
-    """The engraved score of the chart as an HTML fragment (inline SVG), laid out for a screen
-    `width` CSS pixels wide, with the capo / transposition currently chosen on screen."""
-    from html import escape
-
-    from app.pipeline.score import TooLong, engrave
-
-    song = _song_for_user(session, song_id, user)
-    chart, own = _chart_for(session, song, user)
-    if chart is None:
-        raise HTTPException(404, "This song has no chart yet.")
-    if not ((capo is None or 0 <= capo <= 9) and -6 <= key <= 6):
-        raise HTTPException(400, "Capo must be 0–9 and transposition −6…+6.")
-    try:
-        engraving = engrave(chart.chordpro, width=width, capo=capo, key=key)
-    except TooLong as exc:
-        raise HTTPException(413, str(exc))
-    if not engraving.pages:
-        return HTMLResponse('<p class="muted">This chart has no chords to engrave yet.</p>')
-    note = ""
-    if engraving.unbarred:
-        lyrics = _lyrics_info(song)
-        untimed = lyrics.get("source") == "pasted" or (lyrics.get("source") == "lrclib" and not lyrics.get("synced"))
-        fix = ("Add | bar lines in Edit, or go back to the automatic chart." if own
-               else "These lyrics have no timing, so the words cannot be put into bars." if untimed
-               else "Reprocess the song to get real bars.")
-        note = ('<p class="muted small score-note">Lines without bar lines are drawn with one bar '
-                f"per chord. {escape(fix)}</p>")
-    return HTMLResponse(note + "".join(f'<div class="score-page">{svg}</div>' for svg in engraving.pages))
-
-
-@app.get("/score-font.woff2")
-def score_font():
-    """The music font used by the text of the engraved score (tempo notes, sharps and flats)."""
-    from fastapi.responses import Response
-
-    from app.pipeline.score import music_font
-
-    return Response(music_font(), media_type="font/woff2", headers={"Cache-Control": "public, max-age=604800"})
-
-
-# PDF rendering is CPU and memory heavy: one at a time, and only for charts of sensible size.
 _PDF_LOCK = threading.Lock()
 PDF_MAX_CHARS = 30_000
 
@@ -249,7 +409,6 @@ def _no_fetch(url: str, *args, **kwargs):
 @app.get("/songs/{song_id}/pdf")
 def chart_pdf(request: Request, song_id: int, capo: int | None = None, key: int = 0,
               user: CurrentUser = Depends(current_user), session: Session = Depends(get_session)):
-    """The chart as a PDF, with the capo / transposition currently chosen on screen."""
     from fastapi.responses import Response
     from weasyprint import HTML
 
@@ -264,7 +423,7 @@ def chart_pdf(request: Request, song_id: int, capo: int | None = None, key: int 
     parsed = parse_chordpro(chart.chordpro)
     meta = parsed["meta"]
     m = re.match(r"\s*(\d+)", meta.get("capo", "0"))
-    chart_capo = min(9, int(m.group(1))) if m else 0   # same reading as the page (parseInt)
+    chart_capo = min(9, int(m.group(1))) if m else 0
     capo = chart_capo if capo is None else capo
     if not (0 <= capo <= 9 and -6 <= key <= 6):
         raise HTTPException(400, "Capo must be 0–9 and transposition −6…+6.")
@@ -314,7 +473,6 @@ def edit_page(request: Request, song_id: int, user: CurrentUser = Depends(curren
 @app.post("/songs/{song_id}/edit")
 def save_edit(song_id: int, chordpro: str = Form(...), user: CurrentUser = Depends(current_user),
               session: Session = Depends(get_session)):
-    """Save the user's own copy. The shared draft stays untouched (it is the 'before' for evaluation)."""
     song = _song_for_user(session, song_id, user)
     if len(chordpro) > 100_000:
         raise HTTPException(400, "That chart is too long.")
@@ -330,7 +488,6 @@ def save_edit(song_id: int, chordpro: str = Form(...), user: CurrentUser = Depen
 @app.post("/songs/{song_id}/chord")
 def change_chord(song_id: int, index: int = Form(...), chord: str = Form(""), expected: str = Form(...),
                  user: CurrentUser = Depends(current_user), session: Session = Depends(get_session)):
-    """Tap-to-edit: change or remove one chord. Works on the user's own copy (created on first edit)."""
     from fastapi.responses import Response
 
     from app.pipeline.chart import CHORD_SYMBOL, replace_chord
@@ -352,7 +509,7 @@ def change_chord(song_id: int, index: int = Form(...), chord: str = Form(""), ex
         session.add(Chart(song_id=song.id, user_id=user.id, chordpro=text))
     try:
         session.commit()
-    except IntegrityError:  # two first edits at once: the other one won
+    except IntegrityError:
         session.rollback()
         raise HTTPException(409, "The chart changed; reload the page.")
     return Response(status_code=204)
@@ -372,7 +529,6 @@ def reset_edit(song_id: int, user: CurrentUser = Depends(current_user),
 @app.post("/songs/{song_id}/lyrics")
 def paste_lyrics(song_id: int, lyrics: str = Form(...), user: CurrentUser = Depends(current_user),
                  session: Session = Depends(get_session)):
-    """Lyrics pasted by a user (when LRCLIB had none). Shared by everyone with this song."""
     from app.pipeline.lyrics import plain_lines, save_lyrics
     from app.tasks import build_draft
 
@@ -401,7 +557,6 @@ def reprocess(song_id: int, user: CurrentUser = Depends(current_user),
               session: Session = Depends(get_session)):
     _song_for_user(session, song_id, user)
     stale = datetime.now(timezone.utc) - STALE_AFTER
-    # Atomic claim: only one click/user wins, so the job is never queued twice.
     claimed = session.execute(
         update(Song)
         .where(Song.id == song_id,
@@ -419,7 +574,6 @@ def reprocess(song_id: int, user: CurrentUser = Depends(current_user),
 @app.post("/songs/{song_id}/remove")
 def remove(song_id: int, user: CurrentUser = Depends(current_user),
            session: Session = Depends(get_session)):
-    """Remove from the user's library, with the user's own edited copy. The shared song stays."""
     session.execute(delete(LibraryEntry).where(LibraryEntry.user_id == user.id, LibraryEntry.song_id == song_id))
     session.execute(delete(Chart).where(Chart.user_id == user.id, Chart.song_id == song_id))
     session.commit()
@@ -427,11 +581,6 @@ def remove(song_id: int, user: CurrentUser = Depends(current_user),
 
 
 def _fixture_ids() -> set[str]:
-    """YouTube ids used by evaluation fixtures: their audio is kept even when a song is deleted."""
-    import json
-
-    from app.youtube import parse_youtube_id
-
     ids = set()
     for src in (get_settings().data_dir / "fixtures").glob("*/source.json"):
         try:
@@ -444,9 +593,6 @@ def _fixture_ids() -> set[str]:
 @app.post("/songs/{song_id}/delete")
 def delete_song(song_id: int, user: CurrentUser = Depends(current_user),
                 session: Session = Depends(get_session)):
-    """Admin only: delete a song for everyone (library entries, all chart copies, audio)."""
-    import shutil
-
     if not user.is_admin:
         raise HTTPException(403, "Only the admin can delete a song for everyone.")
     song = session.get(Song, song_id)
@@ -455,7 +601,7 @@ def delete_song(song_id: int, user: CurrentUser = Depends(current_user),
     if song.status in PENDING and song.updated_at > datetime.now(timezone.utc) - STALE_AFTER:
         raise HTTPException(409, "This song is being processed; try again when it has finished.")
     youtube_id = song.youtube_id
-    keep_audio = youtube_id in _fixture_ids()   # decided before anything is deleted
+    keep_audio = youtube_id in _fixture_ids()
     session.execute(delete(LibraryEntry).where(LibraryEntry.song_id == song_id))
     session.execute(delete(Chart).where(Chart.song_id == song_id))
     session.delete(song)

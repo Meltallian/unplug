@@ -21,35 +21,39 @@ def test_rejects(bad):
 
 
 def test_download_is_tried_again_after_a_refusal(tmp_path, monkeypatch):
-    import yt_dlp
+    import json
+    import subprocess
+    from types import SimpleNamespace
 
     from app.pipeline import download as dl
 
     calls = []
 
-    class Flaky:
-        def __init__(self, opts): pass
-        def __enter__(self): return self
-        def __exit__(self, *a): return False
-        def extract_info(self, url, download):
-            calls.append(url)
-            if len(calls) < 3:
-                raise yt_dlp.utils.DownloadError("HTTP Error 403: Forbidden")
-            (tmp_path / "audio.webm").write_bytes(b"x")
-            return {"title": "T", "duration": 3, "requested_downloads": [{"filepath": str(tmp_path / "audio.webm")}]}
+    def flaky_run(cmd, **kw):
+        calls.append(cmd)
+        if len(calls) < 3:
+            return SimpleNamespace(returncode=1, stdout="", stderr="HTTP Error 403: Forbidden")
+        (tmp_path / "audio.webm").write_bytes(b"x")
+        (tmp_path / "audio.info.json").write_text(json.dumps({"title": "T", "duration": 3}))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(dl.yt_dlp, "YoutubeDL", Flaky)
+    monkeypatch.setattr(subprocess, "run", flaky_run)
     monkeypatch.setattr(dl, "RETRY_WAIT", 0.0)
     assert dl.download("abcdefghijk", tmp_path)["title"] == "T" and len(calls) == 3
     calls.clear()
     (tmp_path / "meta.json").unlink()
     monkeypatch.setattr(dl, "RETRIES", 1)
-    import pytest
-    with pytest.raises(yt_dlp.utils.DownloadError):
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: SimpleNamespace(returncode=1, stdout="", stderr="HTTP Error 403: Forbidden"))
+    with pytest.raises(dl.DownloadError):
         dl.download("abcdefghijk", tmp_path)
 
 
 def test_cookies_are_used_from_a_writable_copy(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    from pathlib import Path
+    from types import SimpleNamespace
+
     from app.pipeline import download as dl
 
     secret = tmp_path / "secrets" / "youtube-cookies.txt"
@@ -58,20 +62,17 @@ def test_cookies_are_used_from_a_writable_copy(tmp_path, monkeypatch):
     secret.chmod(0o400)                      # mounted read-only in the containers
     seen = {}
 
-    class Fake:
-        def __init__(self, opts): self.opts = opts
-        def __enter__(self): return self
-        def __exit__(self, *a):              # yt-dlp saves the cookie jar on close
-            Path(self.opts["cookiefile"]).write_text("updated")
-            return False
-        def extract_info(self, url, download):
-            seen["cookiefile"] = self.opts["cookiefile"]
-            song = tmp_path / "song"
-            (song / "audio.webm").write_bytes(b"x")
-            return {"title": "T", "requested_downloads": [{"filepath": str(song / "audio.webm")}]}
+    def fake_run(cmd, **kw):
+        idx = cmd.index("--cookies")
+        cookie_path = Path(cmd[idx + 1])
+        seen["cookiefile"] = str(cookie_path)
+        cookie_path.write_text("updated")    # yt-dlp writes the cookie jar on close
+        song = tmp_path / "song"
+        (song / "audio.webm").write_bytes(b"x")
+        (song / "audio.info.json").write_text(json.dumps({"title": "T"}))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    from pathlib import Path
-    monkeypatch.setattr(dl.yt_dlp, "YoutubeDL", Fake)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     dl.download("abcdefghijk", tmp_path / "song", secret)
     assert seen["cookiefile"] != str(secret)
     assert secret.read_text() == "# Netscape HTTP Cookie File\n"

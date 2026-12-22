@@ -1,5 +1,5 @@
-// Chart page: engraved score and lyrics views, capo / transpose, chord diagrams, font size,
-// auto-scroll, screen wake lock.
+// Chart page: lyrics + chords view, capo / transpose, chord diagrams, font size,
+// auto-scroll, screen wake lock, tap-to-edit chord picker.
 (function () {
   "use strict";
   const NAMES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
@@ -19,6 +19,7 @@
     "Csus2": "x30013", "Gsus2": "300033", "Fsus2": "xx3011", "Bm7b5": "x2323x", "F#m7b5": "2x221x",
   };
   const CHORD = /^([A-G])([#b]?)(.*?)(?:\/([A-G])([#b]?))?$/;
+  const SVG_NS = "http://www.w3.org/2000/svg";
 
   const store = {
     get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -31,11 +32,8 @@
   const chartKey = sheet.dataset.key || "";
   const tempo = sheet.dataset.tempo || "";
   const timeSig = sheet.dataset.time || "";
-  const scoreEl = document.getElementById("score");
-  const lyricsEl = document.getElementById("lyrics");
-  const BASE_SIZE = 19;   // the text size at which the score is engraved at its normal size
-  const state = { capo: chartCapo, key: 0, size: store.get("unplug.size", BASE_SIZE), speed: store.get("unplug.speed", 22),
-                  view: store.get("unplug.view", "score") === "lyrics" ? "lyrics" : "score" };
+  const BASE_SIZE = 19;
+  const state = { capo: chartCapo, key: 0, size: store.get("unplug.size", BASE_SIZE), speed: store.get("unplug.speed", 22) };
 
   function pc(letter, acc) { return (PC[letter] + (acc === "#" ? 1 : acc === "b" ? -1 : 0) + 12) % 12; }
 
@@ -47,8 +45,6 @@
     return root + m[3] + bass;
   }
 
-  // The diagram to show for a written chord: its own if we have one (Em7, Dsus4 ...), else the
-  // plain major or minor chord of its root.
   function shapeKey(name) {
     const m = CHORD.exec(name.trim());
     if (!m) return null;
@@ -58,28 +54,51 @@
     return root + (minor ? "m" : "");
   }
 
-  function diagram(name) {
-    const key = shapeKey(name);
+  function svgEl(tag, attrs) {
+    const el = document.createElementNS(SVG_NS, tag);
+    Object.entries(attrs).forEach(([k, v]) => el.setAttribute(k, String(v)));
+    return el;
+  }
+
+  function diagramNode(key) {
     const frets = key && SHAPES[key];
-    if (!frets) return "";
+    if (!frets) return null;
     const f = frets.split("").map((c) => (c === "x" ? -1 : parseInt(c, 10)));
     const played = f.filter((v) => v > 0);
     const base = Math.max(...played, 0) > 4 ? Math.min(...played) : 1;
     const x = (i) => 10 + i * 9, y = (row) => 18 + row * 12;
-    let s = `<svg viewBox="0 0 64 84" role="img" aria-label="${key} chord diagram">`;
-    for (let i = 0; i < 6; i++) s += `<line class="grid" x1="${x(i)}" y1="${y(0)}" x2="${x(i)}" y2="${y(5)}"/>`;
-    for (let r = 0; r <= 5; r++) s += `<line class="${r === 0 && base === 1 ? "nut" : "grid"}" x1="${x(0)}" y1="${y(r)}" x2="${x(5)}" y2="${y(r)}"/>`;
-    if (base > 1) s += `<text x="0" y="${y(0.8)}">${base}</text>`;
+    const wrap = document.createElement("div");
+    wrap.className = "diagram";
+    const svg = svgEl("svg", { viewBox: "0 0 64 84", role: "img", "aria-label": `${key} chord diagram` });
+    for (let i = 0; i < 6; i++) {
+      svg.appendChild(svgEl("line", { class: "grid", x1: x(i), y1: y(0), x2: x(i), y2: y(5) }));
+    }
+    for (let r = 0; r <= 5; r++) {
+      svg.appendChild(svgEl("line", { class: r === 0 && base === 1 ? "nut" : "grid", x1: x(0), y1: y(r), x2: x(5), y2: y(r) }));
+    }
+    if (base > 1) {
+      const t = svgEl("text", { x: 0, y: y(0.8) });
+      t.textContent = String(base);
+      svg.appendChild(t);
+    }
     f.forEach((v, i) => {
-      if (v < 0) s += `<text x="${x(i) - 3}" y="12">×</text>`;
-      else if (v === 0) s += `<circle class="mark" cx="${x(i)}" cy="10" r="2.6"/>`;
-      else s += `<circle class="dot" cx="${x(i)}" cy="${y(v - base + 0.5)}" r="3.6"/>`;
+      if (v < 0) {
+        const t = svgEl("text", { x: x(i) - 3, y: 12 });
+        t.textContent = "×";
+        svg.appendChild(t);
+      } else if (v === 0) {
+        svg.appendChild(svgEl("circle", { class: "mark", cx: x(i), cy: 10, r: 2.6 }));
+      } else {
+        svg.appendChild(svgEl("circle", { class: "dot", cx: x(i), cy: y(v - base + 0.5), r: 3.6 }));
+      }
     });
-    return s + "</svg>";
+    const label = document.createTextNode(key);
+    wrap.append(svg, label);
+    return wrap;
   }
 
   function render() {
-    const semis = chartCapo + state.key - state.capo;  // chart shapes → shapes to play now
+    const semis = chartCapo + state.key - state.capo;
     const used = [];
     document.querySelectorAll(".ch[data-c]").forEach((el) => {
       const name = moveChord(el.dataset.c, semis);
@@ -87,8 +106,8 @@
       const k = shapeKey(name);
       if (k && !used.includes(k)) used.push(k);
     });
-    document.getElementById("diagrams").innerHTML = used
-      .map((k) => `<div class="diagram">${diagram(k)}${k}</div>`).join("");
+    const diagramsEl = document.getElementById("diagrams");
+    diagramsEl.replaceChildren(...used.map(diagramNode).filter(Boolean));
     const key = chartKey ? moveChord(chartKey, state.key) : "";
     const facts = document.getElementById("facts");
     facts.replaceChildren();
@@ -106,70 +125,6 @@
     document.getElementById("key-label").textContent = state.key ? (state.key > 0 ? "+" : "") + state.key : "Key";
     document.documentElement.style.setProperty("--chart-size", state.size + "px");
     document.getElementById("pdf-link").href = `/songs/${sheet.dataset.song}/pdf?capo=${state.capo}&key=${state.key}`;
-    document.documentElement.dataset.view = state.view;      // the stylesheet shows one view and hides the other
-    document.querySelectorAll("#views button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.view === state.view)));
-    if (state.view === "score") loadScore();
-  }
-
-  // --- engraved score ------------------------------------------------------------------------
-  // The server engraves it (Verovio) for the width of this screen, the capo and the key shown.
-  // A+ / A- zoom it: the same screen is laid out as if it were narrower or wider.
-  let scoreShown = "", scoreTimer = 0, scoreRequest = 0;
-  function scoreWidth() {
-    const zoom = state.size / BASE_SIZE;
-    return Math.max(280, Math.min(1600, Math.round(scoreEl.clientWidth / zoom / 20) * 20));
-  }
-  function scoreMessage(text) {
-    const p = document.createElement("p");
-    p.className = "muted";
-    p.textContent = text;
-    scoreEl.replaceChildren(p);
-  }
-  function loadScore(again) {
-    const query = `width=${scoreWidth()}&capo=${state.capo}&key=${state.key}`;
-    if (query === scoreShown && !again) return;
-    scoreShown = query;
-    clearTimeout(scoreTimer);
-    scoreTimer = setTimeout(async () => {     // several taps on capo / key / size: one request
-      const mine = ++scoreRequest;
-      scoreEl.classList.add("loading");
-      if (!scoreEl.childElementCount) scoreMessage("Engraving the score…");
-      let html = null, message = "Couldn't engrave the score.";
-      try {
-        const r = await fetch(`/songs/${sheet.dataset.song}/score?${query}`);
-        if (r.ok) html = await r.text();
-        else try { message = (await r.json()).detail || message; } catch (e) { /* not JSON */ }
-      } catch (e) { /* offline */ }
-      if (mine !== scoreRequest) return;      // a newer request is on its way
-      scoreEl.classList.remove("loading");
-      if (html === null) { scoreShown = ""; scoreMessage(message + " The Lyrics view still works."); return; }
-      scoreEl.innerHTML = html;               // trusted: built by our server, text escaped by the engraver
-    }, again ? 0 : 150);
-  }
-  window.addEventListener("resize", () => { if (state.view === "score") loadScore(); });
-  document.getElementById("views").addEventListener("click", (e) => {
-    const b = e.target.closest("button[data-view]");
-    if (!b) return;
-    state.view = b.dataset.view;
-    store.set("unplug.view", state.view);
-    render();
-  });
-
-  // A chord symbol of the score is the chord mark with the same number in the lyrics view
-  // (both are numbered like the server counts them). Small targets: accept a tap close to one.
-  function scoreChord(e) {
-    if (!scoreEl.contains(e.target)) return null;
-    let best = null, bestDist = 14;
-    scoreEl.querySelectorAll('g.harm[id^="chord-"]').forEach((g) => {
-      const r = g.getBoundingClientRect();
-      const dx = Math.max(r.left - e.clientX, 0, e.clientX - r.right);
-      const dy = Math.max(r.top - e.clientY, 0, e.clientY - r.bottom);
-      if (Math.max(dx, dy) < bestDist) { best = g; bestDist = Math.max(dx, dy); }
-    });
-    if (!best) return null;
-    const ch = lyricsEl.querySelector(`.ch[data-i="${best.id.slice(6)}"]`);
-    if (ch) { best.classList.add("editing"); }
-    return ch;
   }
 
   // --- auto-scroll ---------------------------------------------------------------------------
@@ -195,20 +150,20 @@
   }
   sheet.addEventListener("click", (e) => {
     if (e.target.closest("a, button, form, textarea")) return;
-    if (scrolling) { setScrolling(false); return; }   // while scrolling, a tap only pauses
-    const ch = e.target.closest(".ch[data-i]") || scoreChord(e);
+    if (scrolling) { setScrolling(false); return; }
+    const ch = e.target.closest(".ch[data-i]");
     if (ch) openPicker(ch);
   });
 
   // --- tap a chord to change it ----------------------------------------------------------------
   const picker = document.getElementById("picker");
   const options = document.getElementById("picker-options");
+  const pickerError = document.getElementById("picker-error");
   let editing = null;
 
   function semis() { return chartCapo + state.key - state.capo; }
 
   function candidates(shown) {
-    // chords that fit the key (as shapes for the current capo), plus major/minor and relative swaps
     const out = [shown];
     const m = CHORD.exec(shown);
     if (m) {
@@ -229,9 +184,15 @@
     return [...new Set(out)].slice(0, 12);
   }
 
+  function showPickerError(msg) {
+    pickerError.textContent = msg;
+    pickerError.hidden = !msg;
+  }
+
   function openPicker(ch) {
     editing = ch;
     ch.classList.add("editing");
+    showPickerError("");
     const shown = ch.textContent.trim();
     document.getElementById("picker-title").textContent = "Change " + shown;
     options.replaceChildren(...candidates(shown).map((name) => {
@@ -245,8 +206,8 @@
 
   function closePicker() {
     picker.hidden = true;
+    showPickerError("");
     if (editing) editing.classList.remove("editing");
-    scoreEl.querySelectorAll("g.harm.editing").forEach((g) => g.classList.remove("editing"));
     editing = null;
   }
 
@@ -259,12 +220,11 @@
     if (!r.ok) {
       let msg = "Couldn't save that chord.";
       try { msg = (await r.json()).detail || msg; } catch (e) { /* not JSON */ }
-      alert(msg);
+      showPickerError(msg);
       return;
     }
     if (chartName) el.dataset.c = chartName;
     else {
-      // the server's chord numbering shifts down by one after a removal: mirror it here
       el.removeAttribute("data-c"); el.removeAttribute("data-i"); el.classList.add("empty"); el.textContent = "";
       document.querySelectorAll(".ch[data-i]").forEach((c) => {
         const i = parseInt(c.dataset.i, 10);
@@ -273,7 +233,6 @@
     }
     closePicker();
     render();
-    if (state.view === "score") loadScore(true);   // the chart changed: engrave it again
   }
 
   picker.addEventListener("click", (e) => {
@@ -307,8 +266,6 @@
   });
 
   // --- collapse the diagrams while scrolling down --------------------------------------------
-  // Folding changes the header height, which itself moves the page: ignore scroll events
-  // for a moment after each fold so it doesn't flicker open/closed.
   let lastY = window.scrollY, quietUntil = 0, travel = 0;
   function fold(collapsed) {
     if (head.classList.contains("collapsed") === collapsed) return;
@@ -317,8 +274,6 @@
   }
   window.addEventListener("scroll", () => {
     const y = window.scrollY, dy = y - lastY;
-    // add up movement since the last change of direction, so slow scrolling
-    // (auto-scroll moves less than a pixel per frame) still folds/unfolds
     travel = (Math.sign(dy) === Math.sign(travel)) ? travel + dy : dy;
     if (performance.now() > quietUntil) {
       if ((travel > 24 || scrolling) && y > 80) fold(true);

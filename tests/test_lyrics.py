@@ -81,7 +81,7 @@ TWO = [{"t": 10.0, "text": "one"}, {"t": 150.0, "text": "two words"}]
 def test_times_that_are_heard_in_place_are_kept(tmp_path, monkeypatch):
     from app.pipeline import lyrics
     _listening(monkeypatch, {10.0, 150.0})
-    monkeypatch.setattr(lyrics, "reference_shifts", lambda *a: 1 / 0)
+    monkeypatch.setattr(lyrics, "reference_shifts", lambda *a, **kw: 1 / 0)
     placed = lyrics.place(TWO, tmp_path, tmp_path / "a.wav", META, MATCH, None)
     assert placed["aligned"] == "same" and placed["heard"] == 1.0 and placed["words"] == "heard"
     assert placed["lines"] == [{"t": 10.0, "lrc_t": 10.0, "text": "one", "w": [10.0]},
@@ -91,7 +91,7 @@ def test_times_that_are_heard_in_place_are_kept(tmp_path, monkeypatch):
 def test_lines_not_heard_in_place_are_placed_by_the_reference_recording(tmp_path, monkeypatch):
     from app.pipeline import lyrics
     _listening(monkeypatch, {19.0, 163.0})
-    monkeypatch.setattr(lyrics, "reference_shifts", lambda *a: [(15.0, 9.0), (145.0, 13.0)])
+    monkeypatch.setattr(lyrics, "reference_shifts", lambda *a, **kw: [(15.0, 9.0), (145.0, 13.0)])
     placed = lyrics.place(TWO, tmp_path, tmp_path / "a.wav", META, MATCH, None)
     assert placed["aligned"] == "reference" and [ln["t"] for ln in placed["lines"]] == [19.0, 163.0]
     # placing again starts from the LRCLIB times, not from the placed ones
@@ -102,7 +102,7 @@ def test_lines_not_heard_in_place_are_placed_by_the_reference_recording(tmp_path
 def test_same_length_but_wrong_times_are_fixed_by_ear(tmp_path, monkeypatch):
     from app.pipeline import lyrics, words
     _listening(monkeypatch, {34.0, 171.0})
-    monkeypatch.setattr(lyrics, "reference_shifts", lambda *a: 1 / 0)          # same length: never asked
+    monkeypatch.setattr(lyrics, "reference_shifts", lambda *a, **kw: 1 / 0)          # same length: never asked
     monkeypatch.setattr(words, "transcribe", lambda y, language=None: [])
     monkeypatch.setattr(words, "find_lines", lambda lines, heard: ([24.0, 21.0], 1.0))
     placed = lyrics.place(TWO, tmp_path, tmp_path / "a.wav", {"duration": 201}, MATCH, None)

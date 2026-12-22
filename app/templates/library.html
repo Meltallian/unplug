@@ -4,6 +4,17 @@
   <input type="text" name="link" placeholder="Paste a YouTube link" required inputmode="url" autocomplete="off">
   <button>Add</button>
 </form>
+<details class="upload-box">
+  <summary>Or upload an audio file (MP3, M4A, WAV, FLAC)</summary>
+  <form class="upload-form" method="post" action="/songs/upload" enctype="multipart/form-data">
+    <input type="file" name="file" accept=".mp3,.m4a,.wav,.flac,.ogg,.opus,.webm" required>
+    <div class="upload-meta">
+      <input type="text" name="artist" placeholder="Artist (optional)" maxlength="200">
+      <input type="text" name="title" placeholder="Title (optional)" maxlength="200">
+      <button type="submit">Upload</button>
+    </div>
+  </form>
+</details>
 <form class="add" method="get" action="/">
   <input type="search" name="q" value="{{ q }}" placeholder="Search {{ 'all' if show_all else 'your' }} songs">
   {% if show_all %}<input type="hidden" name="all" value="1">{% endif %}
@@ -20,6 +31,6 @@
   {% endfor %}
 </ul>
 {% else %}
-<p class="muted">{% if q %}No songs match “{{ q }}”.{% else %}No songs yet. Paste a YouTube link above.{% endif %}</p>
+<p class="muted">{% if q %}No songs match “{{ q }}”.{% else %}No songs yet. Paste a YouTube link above or upload an audio file.{% endif %}</p>
 {% endif %}
 {% endblock %}

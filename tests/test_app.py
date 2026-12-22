@@ -244,7 +244,7 @@ def test_stage_timings_recorded():
         s.delete(song); s.commit()
 
 
-# --- score view -----------------------------------------------------------------------------------
+# --- score UI removal + upload + security --------------------------------------------------------
 
 BARRED = ("{title: T}\n{key: C}\n{capo: 0}\n{tempo: 90}\n{time: 4/4}\n"
           "{c: Intro}\n| [C] | % |\n"
@@ -260,72 +260,119 @@ def _set_draft(text):
         s.commit()
 
 
-def test_song_page_has_score_and_lyrics_views(client, tmp_path, monkeypatch):
+def test_song_page_is_lyrics_only_without_score_ui(client, tmp_path, monkeypatch):
     import re
     url = _done_song_with_draft(client, tmp_path, monkeypatch)
     _set_draft(BARRED)
     page = client.get(url).text
-    assert 'id="score"' in page and 'data-view="score"' in page and 'data-view="lyrics"' in page
-    # sung rows: bars as cells with the pickup in front, never a raw "|" among the words
+    assert 'id="score"' not in page and 'data-view="score"' not in page and 'data-view="lyrics"' not in page
+    assert 'id="lyrics"' in page and "Automatic chart (v2)" in page
+    # Legacy barred charts still render cleanly
     assert 'class="line lbars"' in page and 'class="cell pickup"' in page and 'class="line bars"' in page
     assert all("|" not in text for text in re.findall(r'<span class="tx">([^<]*)</span>', page))
-    assert ">hello there <" in page and ">And <" in page
-    assert '<div class="meter">6/8 · ♩. = 60</div>' in page
-    # every chord mark is numbered in text order, as POST /chord counts them
     assert [int(i) for i in re.findall(r'data-i="(\d+)"', page)] == [0, 1, 2, 3, 4]
-    assert re.findall(r'data-c="([^"]+)" data-i', page) == ["C", "C", "G", "Am", "F"]
-
-
-def test_score_fragment_matches_the_page(client, tmp_path, monkeypatch):
-    import re
-    url = _done_song_with_draft(client, tmp_path, monkeypatch)
-    _set_draft(BARRED)
-    r = client.get(url + "/score?width=400")
-    assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
-    assert r.text.startswith('<div class="score-page"><svg') and "score-note" not in r.text
-    page = client.get(url).text
-    assert sorted(int(i) for i in re.findall(r'id="chord-(\d+)"', r.text)) == [int(i) for i in re.findall(r'data-i="(\d+)"', page)]
-    # capo and key as on screen; a silly width is clamped, not refused
-    assert ">D<" in client.get(url + "/score?width=400&key=2").text
-    assert ">A<" in client.get(url + "/score?width=400&capo=3").text and "Capo 3" in client.get(url + "/score?capo=3").text
-    assert client.get(url + "/score?width=1").status_code == 200 and client.get(url + "/score?width=100000").status_code == 200
-    assert client.get(url + "/score?capo=12").status_code == 400 and client.get(url + "/score?key=7").status_code == 400
-    assert client.get("/songs/999/score").status_code == 404
-
-
-def test_score_follows_a_tapped_chord_change(client, tmp_path, monkeypatch):
-    url = _done_song_with_draft(client, tmp_path, monkeypatch)
-    _set_draft(BARRED)
-    assert client.post(url + "/chord", data={"index": 3, "chord": "Dm7", "expected": "Am"}).status_code == 204
-    svg = client.get(url + "/score?width=400").text
-    assert ">Dm7<" in svg and ">Am<" not in svg
-    assert 'data-c="Dm7" data-i="3"' in client.get(url).text
-
-
-def test_score_of_a_chart_without_bars(client, tmp_path, monkeypatch):
-    url = _done_song_with_draft(client, tmp_path, monkeypatch)       # the old draft: "[C]hello", no bar lines
-    r = client.get(url + "/score")
-    assert r.status_code == 200 and "<svg" in r.text and 'id="chord-0"' in r.text
-    assert "score-note" in r.text and "Reprocess" in r.text
-    client.post(url + "/edit", data={"chordpro": "{c: Verse}\n[G]hello\n"})                 # own copy, still no bars
-    assert "Add | bar lines in Edit" in client.get(url + "/score").text
-    client.post(url + "/edit", data={"chordpro": "{title: nothing to play}\n"})
-    assert "no chords to engrave" in client.get(url + "/score").text
-
-
-def test_score_needs_a_chart(client):
-    url = client.post("/songs", data={"link": "_K6KyS3vxkc"}, follow_redirects=False).headers["location"]
+    # Score endpoints are gone
     assert client.get(url + "/score").status_code == 404
+    assert client.get("/score-font.woff2").status_code == 404
 
 
-def test_score_font_is_served(client):
-    r = client.get("/score-font.woff2")
-    assert r.status_code == 200 and r.headers["content-type"] == "font/woff2" and r.content[:4] == b"wOF2"
-    assert "max-age" in r.headers["cache-control"]
+def test_song_page_shows_claude_opus_badge(client, tmp_path, monkeypatch):
+    import json
+    url = _done_song_with_draft(client, tmp_path, monkeypatch)
+    meta_path = tmp_path / "songs" / "_K6KyS3vxkc" / "cache" / "chart_meta.json"
+    meta_path.write_text(json.dumps({"source": "claude-opus", "version": "v2"}))
+    assert "Refined with Claude Opus" in client.get(url).text
+
+
+def test_security_headers_and_cross_origin_post_blocked(client):
+    r = client.get("/")
+    assert r.headers["x-content-type-options"] == "nosniff"
+    assert r.headers["x-frame-options"] == "DENY"
+    csp = r.headers["content-security-policy"]
+    assert "script-src 'self'" in csp and "unsafe-inline" not in csp.split("script-src")[1].split(";")[0]
+    bad = client.post("/songs", data={"link": "_K6KyS3vxkc"}, headers={"Origin": "https://evil.example", "Host": "testserver"})
+    assert bad.status_code == 403
+
+
+def _make_wav_bytes() -> bytes:
+    import io
+    import wave
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(8000)
+        wf.writeframes(b"\x00\x00" * 8000)
+    return buf.getvalue()
+
+
+def test_audio_upload_valid_wav_creates_song_and_enqueues(client, tmp_path, monkeypatch):
+    import json
+    import stat
+    from app.config import get_settings
+    from app.db import SessionLocal
+    from app.models import Song
+
+    monkeypatch.setattr(get_settings(), "data_dir", tmp_path)
+    wav = _make_wav_bytes()
+    r = client.post(
+        "/songs/upload",
+        files={"file": ("My Band - Acoustic Demo.wav", wav, "audio/wav")},
+        data={"artist": "", "title": ""},
+        follow_redirects=False,
+    )
+    assert r.status_code == 303 and len(client.enqueued) == 1
+    with SessionLocal() as s:
+        song = s.query(Song).one()
+        assert song.youtube_id.startswith("up_")
+        assert song.artist == "My Band" and song.title == "Acoustic Demo"
+        stored = tmp_path / "songs" / song.youtube_id / "audio.wav"
+        assert stored.is_file()
+        assert (stored.stat().st_mode & stat.S_IXUSR) == 0
+        meta = json.loads((tmp_path / "songs" / song.youtube_id / "meta.json").read_text())
+        assert meta["source"] == "upload" and meta["audio_file"] == "audio.wav"
+
+
+def test_audio_upload_rejects_bad_ext_magic_and_size(client, tmp_path, monkeypatch):
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "data_dir", tmp_path)
+    # Disallowed extension
+    r = client.post("/songs/upload", files={"file": ("malware.exe", b"MZ\x00\x00", "application/octet-stream")})
+    assert r.status_code == 400
+    # Disguised HTML pretending to be MP3
+    r = client.post("/songs/upload", files={"file": ("evil.mp3", b"<html><script>alert(1)</script></html>", "audio/mpeg")})
+    assert r.status_code == 400
+    # Empty file
+    r = client.post("/songs/upload", files={"file": ("empty.mp3", b"", "audio/mpeg")})
+    assert r.status_code == 400
+    # Oversized file
+    monkeypatch.setattr(get_settings(), "max_upload_mb", 1)
+    big_mp3 = b"ID3\x03\x00" + b"\x00" * (1024 * 1024 + 10)
+    r = client.post("/songs/upload", files={"file": ("big.mp3", big_mp3, "audio/mpeg")})
+    assert r.status_code == 413
+
+
+def test_audio_upload_sanitizes_traversal_filename(client, tmp_path, monkeypatch):
+    from app.config import get_settings
+    from app.db import SessionLocal
+    from app.models import Song
+
+    monkeypatch.setattr(get_settings(), "data_dir", tmp_path)
+    mp3 = b"ID3\x03\x00\x00\x00\x00\x00\x00" + b"\x00" * 64
+    monkeypatch.setattr("app.main._probe_audio_duration", lambda p: 12.0)
+    r = client.post(
+        "/songs/upload",
+        files={"file": ("../../etc/passwd.mp3", mp3, "audio/mpeg")},
+        follow_redirects=False,
+    )
+    assert r.status_code == 303
+    with SessionLocal() as s:
+        song = s.query(Song).one()
+        assert (tmp_path / "songs" / song.youtube_id / "audio.mp3").is_file()
+        assert ".." not in song.title and "/" not in song.title
 
 
 def test_pdf_template_shows_bar_rows():
-    # the HTML that goes to WeasyPrint (the PDF itself needs libpango, see test_pdf_download)
     import re
     from app import main
     from app.pipeline.chart import parse_chordpro

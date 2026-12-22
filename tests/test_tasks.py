@@ -4,12 +4,12 @@ def test_task_claims_job_only_once(client, monkeypatch):
     from app.models import Song
 
     calls = []
-    monkeypatch.setattr(tasks, "download", lambda yid, d, c=None: calls.append(yid) or
+    monkeypatch.setattr(tasks, "download", lambda yid, d, c=None, **kw: calls.append(yid) or
                         {"title": "T", "duration": 1, "artist": "A", "uploader": "U"})
     monkeypatch.setattr(tasks, "decode", lambda d: d / "audio.wav")
     monkeypatch.setattr(tasks, "analyze", lambda wav, out: {})
-    monkeypatch.setattr(tasks, "fetch_lyrics", lambda d, wav, meta, analysis=None, cookies=None: {"lines": []})
-    monkeypatch.setattr(tasks, "build_draft", lambda song_id: None)
+    monkeypatch.setattr(tasks, "fetch_lyrics", lambda d, wav, meta, analysis=None, cookies=None, **kw: {"lines": []})
+    monkeypatch.setattr(tasks, "build_draft", lambda song_id, **kw: None)
     client.post("/songs", data={"link": "_K6KyS3vxkc"})
     with SessionLocal() as s:
         song_id = s.query(Song).one().id

@@ -350,3 +350,28 @@ def tempo(beats: np.ndarray) -> float:
         return 0.0
     typical = gaps[np.abs(gaps - median) <= 0.1 * median]
     return float(60.0 / (typical.mean() if len(typical) else median))   # a few uneven beats: no "typical" ones
+
+
+def normalize_guitar_tempo(bpm: float, meter: int, chords_per_bar: float | None = None) -> float:
+    """Fix common beat-tracker half-time / double-time octave errors for a guitarist count."""
+    if bpm <= 0:
+        return 0.0
+    value = float(bpm)
+    if meter == 4:
+        while value < 68.0:
+            value *= 2.0
+        if 68.0 <= value < 78.0 and chords_per_bar is not None and chords_per_bar >= 1.8:
+            value *= 2.0
+        while value > 175.0:
+            value /= 2.0
+    elif meter == 3:
+        while value < 60.0:
+            value *= 2.0
+        while value > 180.0:
+            value /= 2.0
+    elif meter == 6:
+        while value < 38.0:
+            value *= 2.0
+        while value > 115.0:
+            value /= 2.0
+    return round(value, 2)

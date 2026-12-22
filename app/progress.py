@@ -14,7 +14,7 @@ from app.models import Song, SongStatus
 
 STAGES = ["download", "chords", "lyrics", "chart"]
 LABELS = {"starting": "Starting", "download": "Downloading the audio", "chords": "Detecting chords",
-          "lyrics": "Fetching lyrics", "chart": "Building the chart"}
+          "lyrics": "Fetching lyrics", "chart": "Refining and building the chart"}
 PER_MINUTE = {"chords", "lyrics"}   # cost grows with the song's length
 DEFAULTS = {"download": 8.0, "chords": 9.0, "lyrics": 1.5, "chart": 0.5}   # seconds (per audio minute if scaled)
 # Faster than this means the stage was served from cache (e.g. a reprocess): not a useful estimate.

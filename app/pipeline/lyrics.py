@@ -37,7 +37,7 @@ _NOISE = re.compile(
     re.I)
 _VARIANTS = ("unplugged", "acoustic", "live", "remix", "demo", "piano", "orchestral")
 SAME_LENGTH = 3.0  # seconds; lyrics this close in length to the video need no offset
-OFFSET_VERSION = 5  # bump when the placement changes: cached lyrics are placed again
+OFFSET_VERSION = 6  # bump when the placement changes: cached lyrics are placed again
 REFERENCE_TOL = 2.0  # seconds; the reference recording must be this close in length to the lyrics' own
 WINDOW_S, HOP_S = 30.0, 10.0   # the recordings are matched in windows of this length, this far apart
 MIN_MATCH = 0.6     # mean chord agreement (0..1) a window needs to count as found in the video
@@ -192,13 +192,20 @@ def estimate_offset(lines: list[dict], activity: np.ndarray, hop_s: float,
     return round(float(best), 2)
 
 
-def find_reference(artist: str, track: str, lyrics_duration: float, exclude_id: str) -> str | None:
+def find_reference(
+    artist: str,
+    track: str,
+    lyrics_duration: float,
+    exclude_id: str,
+    *,
+    ytdlp_bin: str | None = None,
+    data_dir: Path | None = None,
+) -> str | None:
     """YouTube id of the recording the lyrics were timed on: an upload of exactly its length."""
-    import yt_dlp
+    from app.pipeline.download import search_youtube
 
-    search = yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": True, "noplaylist": True})
     for query in (f"{artist} {track} topic", f"{artist} {track}"):       # "topic": the label's audio upload
-        found = search.extract_info(f"ytsearch8:{query}", download=False).get("entries") or []
+        found = search_youtube(query, max_results=8, ytdlp_bin=ytdlp_bin, data_dir=data_dir)
         for entry in found:
             if entry.get("id") != exclude_id and entry.get("duration") \
                     and abs(entry["duration"] - lyrics_duration) <= REFERENCE_TOL:
@@ -254,7 +261,16 @@ def shift_at(shifts: list[tuple[float, float]], t: float) -> float:
     return min(shifts, key=lambda k: abs(k[0] - t))[1]
 
 
-def reference_shifts(song_dir: Path, wav: Path, meta: dict, match: dict, cookies_file: Path | None) -> list[tuple[float, float]] | None:
+def reference_shifts(
+    song_dir: Path,
+    wav: Path,
+    meta: dict,
+    match: dict,
+    cookies_file: Path | None,
+    *,
+    ytdlp_bin: str | None = None,
+    data_dir: Path | None = None,
+) -> list[tuple[float, float]] | None:
     """match_recordings() between the recording the lyrics were timed on and this video; None
     when that recording is not found or does not match. Its audio is not kept."""
     import shutil
@@ -269,12 +285,14 @@ def reference_shifts(song_dir: Path, wav: Path, meta: dict, match: dict, cookies
     duration, video_duration = match.get("duration"), meta.get("duration") or 0
     if not (artist and track and duration):
         return None
-    ref_id = find_reference(artist, track, duration, meta.get("youtube_id", ""))
+    yt_id = meta.get("youtube_id", "")
+    exclude_id = "" if (meta.get("source") == "upload" or yt_id.startswith("up_")) else yt_id
+    ref_id = find_reference(artist, track, duration, exclude_id, ytdlp_bin=ytdlp_bin, data_dir=data_dir)
     if not ref_id:
         return None
     ref_dir = song_dir / "cache" / "reference"
     try:
-        download(ref_id, ref_dir, cookies_file)
+        download(ref_id, ref_dir, cookies_file, ytdlp_bin=ytdlp_bin, data_dir=data_dir)
         y, sr = librosa.load(decode(ref_dir), sr=None, mono=True)
         reference = chords.plain_probabilities(btc.chord_probabilities(y, sr))
     finally:
@@ -303,8 +321,18 @@ FITS = 0.35   # share of lines that must be heard where their times say for the 
               # (on test songs: 65 % of lines in the right place are heard, 4 % of lines 17 s away)
 
 
-def place(lines: list[dict], song_dir: Path, wav: Path, meta: dict, match: dict, analysis: dict | None,
-          cookies_file: Path | None = None) -> dict:
+def place(
+    lines: list[dict],
+    song_dir: Path,
+    wav: Path,
+    meta: dict,
+    match: dict,
+    analysis: dict | None,
+    cookies_file: Path | None = None,
+    *,
+    ytdlp_bin: str | None = None,
+    data_dir: Path | None = None,
+) -> dict:
     """Put synced lines and their words on the video's timeline.
 
     Returns {"lines": [{"t", "lrc_t", "text", "w"}], "offset": 0.0, "aligned": how the lines were
@@ -353,7 +381,7 @@ def place(lines: list[dict], song_dir: Path, wav: Path, meta: dict, match: dict,
 
     if differ:
         try:
-            shifts = reference_shifts(song_dir, wav, meta, match, cookies_file)
+            shifts = reference_shifts(song_dir, wav, meta, match, cookies_file, ytdlp_bin=ytdlp_bin, data_dir=data_dir)
         except Exception:      # lyrics are optional: no network, no such upload, a failed download ...
             shifts = None
         if shifts:
@@ -379,8 +407,16 @@ def place(lines: list[dict], song_dir: Path, wav: Path, meta: dict, match: dict,
     return done("same", as_timed)
 
 
-def fetch_lyrics(song_dir: Path, wav: Path, meta: dict, analysis: dict | None = None,
-                 cookies_file: Path | None = None) -> dict:
+def fetch_lyrics(
+    song_dir: Path,
+    wav: Path,
+    meta: dict,
+    analysis: dict | None = None,
+    cookies_file: Path | None = None,
+    *,
+    ytdlp_bin: str | None = None,
+    data_dir: Path | None = None,
+) -> dict:
     """Lyrics for a song (cached). `analysis`: the chord stage's result, used to place the lyrics."""
     out = song_dir / "cache" / "lyrics.json"
     if out.exists():
@@ -388,7 +424,8 @@ def fetch_lyrics(song_dir: Path, wav: Path, meta: dict, analysis: dict | None = 
             cached = json.loads(out.read_text())
             if cached.get("source") == "lrclib" and cached.get("synced") and cached.get("match") \
                     and cached.get("offset_version") != OFFSET_VERSION:
-                cached.update(place(cached["lines"], song_dir, wav, meta, cached["match"], analysis, cookies_file))
+                cached.update(place(cached["lines"], song_dir, wav, meta, cached["match"], analysis, cookies_file,
+                                    ytdlp_bin=ytdlp_bin, data_dir=data_dir))
                 cached["offset_version"] = OFFSET_VERSION
                 save_lyrics(out, cached)
             if cached.get("source") != "none":
@@ -409,7 +446,8 @@ def fetch_lyrics(song_dir: Path, wav: Path, meta: dict, analysis: dict | None = 
         result = {"source": "lrclib", "synced": synced, "offset": 0.0, "offset_version": OFFSET_VERSION,
                   "query": [artist, track], "match": kept}
         if synced:
-            result.update(place(parse_lrc(match["syncedLyrics"]), song_dir, wav, meta, kept, analysis, cookies_file))
+            result.update(place(parse_lrc(match["syncedLyrics"]), song_dir, wav, meta, kept, analysis, cookies_file,
+                                ytdlp_bin=ytdlp_bin, data_dir=data_dir))
         else:
             result["lines"] = plain_lines(match.get("plainLyrics") or "")
     save_lyrics(out, result)

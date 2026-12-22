@@ -6,9 +6,6 @@
   <title>{{ chart.meta.get("title") or song.title }} · unplug</title>
   <link rel="stylesheet" href="/static/style.css?v={{ static_version }}">
   <link rel="stylesheet" href="/static/chart.css?v={{ static_version }}">
-  <script>/* the view chosen last time, before anything is painted */
-    try { document.documentElement.dataset.view = localStorage.getItem("unplug.view") === '"lyrics"' ? "lyrics" : "score"; } catch (e) { document.documentElement.dataset.view = "score"; }
-  </script>
 </head>
 <body class="chart-page">
 <header class="chart-head" id="head">
@@ -23,9 +20,6 @@
   </div>
   <div class="facts-row">
     <div class="facts" id="facts"></div>
-    <div class="views" id="views" role="group" aria-label="View">
-      <button type="button" data-view="score" aria-pressed="true">Score</button><button type="button" data-view="lyrics" aria-pressed="false">Lyrics</button>
-    </div>
   </div>
   <div class="diagrams" id="diagrams" aria-label="Chord diagrams"></div>
 </header>
@@ -39,8 +33,7 @@
       data-key="{{ chart.meta.get('key', '') }}" data-capo="{{ chart.meta.get('capo', '0') }}"
       data-tempo="{{ chart.meta.get('tempo', '') }}" data-time="{{ chart.meta.get('time', '') }}">
   {% if own %}<p class="note">Your edited version. <form method="post" action="/songs/{{ song.id }}/reset" class="inline"
-     onsubmit="return confirm('Discard your edits and go back to the automatic chart?')"><button class="link">Back to the automatic chart</button></form></p>{% endif %}
-  <div class="score" id="score" aria-label="Engraved score"></div>
+     data-confirm="Discard your edits?"><button class="link">Back to the automatic chart</button></form></p>{% endif %}
   <div class="lyrics" id="lyrics">
   {% for section in chart.sections %}
   <section>
@@ -74,14 +67,21 @@
   {% elif lyrics_source == "pasted" or (lyrics_source == "lrclib" and not lyrics_synced) %}
   <p class="muted small">Lyrics without timing: chords are spread evenly, so expect to fix their positions.</p>
   {% endif %}
-  <p class="muted small">Automatic chart: chords are a first guess. Tap Edit to fix them.</p>
+  <p class="muted small">
+    {% if chart_source == "claude-opus" %}
+    <span class="chart-badge refined">Refined with Claude Opus</span>
+    {% else %}
+    <span class="chart-badge">Automatic chart (v2)</span>
+    {% endif %}
+    Tap any chord to change it, or Edit for the full chart.
+  </p>
   <div class="song-actions">
     <form method="post" action="/songs/{{ song.id }}/reprocess"><button class="secondary">Reprocess</button></form>
     <form method="post" action="/songs/{{ song.id }}/remove"
-          onsubmit="return confirm('Remove this song from your library?{% if own %} Your edited version will be deleted too.{% endif %}')"><button class="secondary">Remove from my library</button></form>
+          data-confirm="Confirm remove?"><button class="secondary">Remove from my library</button></form>
     {% if user.is_admin %}
     <form method="post" action="/songs/{{ song.id }}/delete"
-          onsubmit="return confirm('Delete this song for EVERYONE? All libraries, all edited versions and the audio will be deleted. This cannot be undone.')"><button class="secondary danger">Delete for everyone</button></form>
+          data-confirm="Confirm delete for ALL?"><button class="secondary danger">Delete for everyone</button></form>
     {% endif %}
   </div>
 </main>
@@ -96,11 +96,13 @@
 <div class="picker" id="picker" hidden>
   <div class="picker-card" role="dialog" aria-label="Change chord">
     <div class="picker-head"><span id="picker-title">Change chord</span><button class="link" data-pick-close>Close</button></div>
+    <p class="picker-error" id="picker-error" role="alert" hidden></p>
     <div class="picker-options" id="picker-options"></div>
     <form class="picker-custom" id="picker-custom"><input name="c" placeholder="Other chord, e.g. Fmaj7" autocomplete="off" autocapitalize="off"><button>OK</button></form>
     <button class="link danger" data-pick-remove>Remove this chord</button>
   </div>
 </div>
-<script src="/static/chart.js?v={{ static_version }}"></script>
+<script src="/static/app.js?v={{ static_version }}" defer></script>
+<script src="/static/chart.js?v={{ static_version }}" defer></script>
 </body>
 </html>

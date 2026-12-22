@@ -9,10 +9,11 @@ from app.config import get_settings
 from app.db import SessionLocal
 from app.models import Chart, Song, SongStatus
 from app.pipeline.audio import decode
-from app.pipeline.chart import build_chordpro
+from app.pipeline.chart import build_structured_draft
 from app.pipeline.chords import analyze, load_segments
-from app.pipeline.download import download
+from app.pipeline.download import download, resolve_ytdlp_bin
 from app.pipeline.lyrics import fetch_lyrics, guess_artist_track
+from app.pipeline.refine import refine_chart
 
 settings = get_settings()
 celery = Celery("unplug", broker=settings.redis_url, backend=None)
@@ -20,11 +21,7 @@ celery.conf.update(task_acks_late=True, worker_prefetch_multiplier=1, broker_con
 
 
 def recover_interrupted() -> list[int]:
-    """Songs left 'processing' by a worker that was stopped mid-job go back in the queue.
-
-    Runs when the worker starts. There is a single worker container, so at that moment
-    nothing can really be processing: any such row is an orphan.
-    """
+    """Songs left 'processing' by a worker that was stopped mid-job go back in the queue."""
     with SessionLocal() as s:
         stuck = s.scalars(select(Song).where(Song.status == SongStatus.processing)).all()
         for song in stuck:
@@ -56,7 +53,7 @@ def _stage(song_id: int, stage: str | None, **fields) -> None:
         song = s.get(Song, song_id)
         if song.stage and song.stage_started_at and song.stage != "starting":
             started = song.stage_started_at
-            if started.tzinfo is None:          # SQLite returns naive datetimes
+            if started.tzinfo is None:
                 started = started.replace(tzinfo=timezone.utc)
             song.timings = {**(song.timings or {}), song.stage: round((now - started).total_seconds(), 1)}
         song.stage, song.stage_started_at = stage, now if stage else None
@@ -65,11 +62,22 @@ def _stage(song_id: int, stage: str | None, **fields) -> None:
         s.commit()
 
 
-def build_draft(song_id: int) -> None:
-    """(Re)build the shared draft chart from cached stages. Users' edited copies are left alone."""
+def _wav_duration(wav_path) -> float | None:
+    import soundfile as sf
+
+    try:
+        info = sf.info(str(wav_path))
+        return round(float(info.duration), 2) if info.duration > 0 else None
+    except Exception:
+        return None
+
+
+def build_draft(song_id: int, *, force_refine: bool = False) -> None:
+    """(Re)build the shared draft chart from cached stages (and refine with Claude Opus if enabled)."""
+    cfg = get_settings()
     with SessionLocal() as s:
         song = s.get(Song, song_id)
-        song_dir = settings.songs_dir / song.youtube_id
+        song_dir = cfg.songs_dir / song.youtube_id
         meta = json.loads((song_dir / "meta.json").read_text())
         chords_path = song_dir / "cache" / "chords.json"
         if not chords_path.exists():
@@ -77,20 +85,39 @@ def build_draft(song_id: int) -> None:
         analysis = json.loads(chords_path.read_text())
         lyrics_path = song_dir / "cache" / "lyrics.json"
         lyrics = json.loads(lyrics_path.read_text()) if lyrics_path.exists() else {"lines": []}
-        text = build_chordpro(title=song.title or meta["title"], artist=song.artist or "",
-                              analysis=analysis, segments=load_segments(analysis),
-                              lyrics=lyrics, duration=meta.get("duration") or 0)
+
+        draft_text, context = build_structured_draft(
+            title=song.title or meta["title"],
+            artist=song.artist or "",
+            analysis=analysis,
+            segments=load_segments(analysis),
+            lyrics=lyrics,
+            duration=meta.get("duration") or song.duration or 0,
+        )
+
+        refined = refine_chart(
+            context,
+            settings=cfg,
+            cache_path=song_dir / "cache" / "refined-v2.json",
+            force=force_refine,
+        )
+        final_text = refined if refined else draft_text
+        chart_meta = {"source": "claude-opus" if refined else "deterministic", "version": "v2"}
+        meta_file = song_dir / "cache" / "chart_meta.json"
+        meta_file.parent.mkdir(parents=True, exist_ok=True)
+        meta_file.write_text(json.dumps(chart_meta, indent=1))
+
         draft = s.scalar(select(Chart).where(Chart.song_id == song_id, Chart.user_id.is_(None)))
         if draft:
-            draft.chordpro = text
+            draft.chordpro = final_text
         else:
-            s.add(Chart(song_id=song_id, user_id=None, chordpro=text))
+            s.add(Chart(song_id=song_id, user_id=None, chordpro=final_text))
         s.commit()
 
 
 @celery.task(name="process_song")
 def process_song(song_id: int) -> None:
-    # Atomically claim the job: a duplicate or outdated message finds nothing to claim and exits.
+    cfg = get_settings()
     with SessionLocal() as s:
         claimed = s.execute(
             update(Song).where(Song.id == song_id, Song.status == SongStatus.queued)
@@ -101,23 +128,35 @@ def process_song(song_id: int) -> None:
         if not claimed:
             return
         youtube_id = s.get(Song, song_id).youtube_id
-    song_dir = settings.songs_dir / youtube_id
+    song_dir = cfg.songs_dir / youtube_id
+    ytdlp_bin = resolve_ytdlp_bin(cfg.data_dir, cfg.ytdlp_bin)
     try:
         _stage(song_id, "download")
-        meta = download(youtube_id, song_dir, settings.cookies_file)
+        meta = download(youtube_id, song_dir, cfg.cookies_file, ytdlp_bin=ytdlp_bin, data_dir=cfg.data_dir)
         artist, track = guess_artist_track(meta)
-        _set(song_id, title=track or meta["title"], duration=meta["duration"], artist=artist or meta.get("uploader"))
+        _set(song_id, title=track or meta["title"], duration=meta.get("duration"), artist=artist or meta.get("uploader"))
+
         _stage(song_id, "chords")
         wav = decode(song_dir)
+        if not meta.get("duration"):
+            if wav_dur := _wav_duration(wav):
+                meta["duration"] = wav_dur
+                (song_dir / "meta.json").write_text(json.dumps(meta, indent=2))
+                _set(song_id, duration=wav_dur)
         analysis = analyze(wav, song_dir / "cache" / "chords.json")
+
         _stage(song_id, "lyrics")
-        lyrics = fetch_lyrics(song_dir, wav, meta, analysis, settings.cookies_file)
+        lyrics = fetch_lyrics(
+            song_dir, wav, meta, analysis, cfg.cookies_file,
+            ytdlp_bin=ytdlp_bin, data_dir=cfg.data_dir,
+        )
         if (match := lyrics.get("match")) and " - " not in match["trackName"]:
             _set(song_id, title=match["trackName"], artist=match["artistName"])
+
         _stage(song_id, "chart")
-        build_draft(song_id)
+        build_draft(song_id, force_refine=True)
         _stage(song_id, None, status=SongStatus.done)
-    except Exception as exc:  # report any failure to the user
+    except Exception as exc:
         _set(song_id, status=SongStatus.failed, error=f"{type(exc).__name__}: {exc}"[:2000])
         raise
 

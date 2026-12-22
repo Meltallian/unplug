@@ -39,7 +39,7 @@ class Params:
 
 
 PARAMS = Params()
-VERSION = "btc-4"
+VERSION = "btc-5"
 
 # The decoder first chooses among the 24 major and minor chords; every richer chord of the model
 # counts towards the plain chord a guitarist would strum instead. A sus chord has no third, so it
@@ -186,6 +186,38 @@ def merge_short(segments: list[dict], min_beats: np.ndarray) -> list[dict]:
     return out
 
 
+def smooth_blips(segments: list[dict], max_beats: int = 2, max_seconds: float = 1.2) -> list[dict]:
+    """Collapse transient A -> B -> A chord blips (< max_beats and < max_seconds)."""
+    if len(segments) < 3:
+        return segments
+    items = [dict(s) for s in segments]
+    for i in range(1, len(items) - 1):
+        prev_c, cur_c, next_c = items[i - 1]["chord"], items[i]["chord"], items[i + 1]["chord"]
+        dur = items[i]["end"] - items[i]["start"]
+        if cur_c != "N" and prev_c != "N" and prev_c == next_c and cur_c != prev_c:
+            if items[i]["beats"] < max_beats and dur < max_seconds:
+                items[i]["chord"] = prev_c
+    out: list[dict] = []
+    for s in items:
+        if out and out[-1]["chord"] == s["chord"]:
+            out[-1]["end"], out[-1]["beats"] = s["end"], out[-1]["beats"] + s["beats"]
+        else:
+            out.append(s)
+    return out
+
+
+def _chords_per_active_bar(segments: list[dict], downbeats: np.ndarray) -> float | None:
+    """Median number of chord changes/chords per active bar, used for half-time detection."""
+    if len(downbeats) < 3:
+        return None
+    counts = []
+    for b0, b1 in zip(downbeats, downbeats[1:]):
+        active = {s["chord"] for s in segments if s["chord"] != "N" and s["start"] < b1 - 0.1 and s["end"] > b0 + 0.1}
+        if active:
+            counts.append(len(active))
+    return float(np.median(counts)) if counts else None
+
+
 def decode_beats(probs: np.ndarray, rms: np.ndarray, times: np.ndarray, pos: np.ndarray, size,
                  p: Params = PARAMS, min_beats: np.ndarray | None = None) -> tuple[list[dict], tuple]:
     """Chords from per-beat model probabilities (beats × 170), loudness, the beat bounds (beats + 1
@@ -226,8 +258,9 @@ def decode_beats(probs: np.ndarray, rms: np.ndarray, times: np.ndarray, pos: np.
             s["chord"] = (root, _written_quality((root, quality), span.T @ weights[first:last + 1], p))
     one_spelling(segments)
     segments = merge_short(segments, np.ones(len(pos)) if min_beats is None else min_beats)
+    segments = smooth_blips(segments)
     for s in segments:
-        del s["first"]
+        s.pop("first", None)
     return segments, key
 
 
@@ -255,6 +288,11 @@ def decode(feats: dict, p: Params = PARAMS) -> dict:
     segments, key = decode_beats(probs, rms, times, pos, size, p, unit)
 
     meters = grid.sections()
+    raw_tempo = float(meters[0]["tempo"])
+    chords_per_bar = _chords_per_active_bar(segments, grid.downbeats)
+    norm_tempo = rhythm.normalize_guitar_tempo(raw_tempo, meters[0]["meter"], chords_per_bar)
+    if meters:
+        meters[0] = {**meters[0], "tempo": norm_tempo}
     weighted = [(s["chord"], s["end"] - s["start"]) for s in segments if s["chord"] != "N"]
     if weighted:
         key = key_of_song(weighted)                   # the first guess (before decoding) only steered the decoder
@@ -262,7 +300,8 @@ def decode(feats: dict, p: Params = PARAMS) -> dict:
         "version": VERSION,
         "params": asdict(p),
         "tuning_semitones": round(float(feats["tuning"]), 3),
-        "tempo": meters[0]["tempo"],                  # of the beat the time signature names, at the start
+        "raw_tempo": round(raw_tempo, 2),
+        "tempo": norm_tempo,                          # guitarist-friendly tempo (octave-normalized)
         "meter": meters[0]["meter"],                  # 3 = 3/4, 4 = 4/4, 6 = 6/8, at the start
         "meters": meters,                             # ... and every change of time signature after that
         "downbeats": [round(float(t), 3) for t in grid.downbeats],
